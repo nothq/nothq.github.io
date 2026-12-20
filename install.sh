@@ -1,47 +1,107 @@
 #!/bin/sh
-# Installs a nothq app from its latest GitHub release. notslack by default:
+# Installs nothq apps from their latest GitHub releases. All three by default:
 #
 #   curl -fsSL https://nothq.github.io/install.sh | sh
+#   curl -fsSL https://nothq.github.io/install.sh | sh -s notslack
 #   curl -fsSL https://nothq.github.io/install.sh | sh -s notnotion
 #   curl -fsSL https://nothq.github.io/install.sh | sh -s notsuperhuman
 #
-# macOS: copies <app>.app into /Applications (or ~/Applications) and opens it.
+# macOS: copies <app>.app into /Applications (or ~/Applications). Opens the app
+# when installing a single app unless NOTHQ_NO_OPEN is set.
 # Linux: unpacks into ~/.local/share/nothq/<app>, links ~/.local/bin/<app>
 # and adds a launcher to your applications menu.
 set -eu
 
-app=${1:-notslack}
-case "$app" in
-    notslack)
-        summary="Slack, without the browser"
-        categories="Network;InstantMessaging;Chat;"
-        ;;
-    notnotion)
-        summary="Notion, without the browser"
-        categories="Office;"
-        ;;
-    notsuperhuman)
-        summary="Superhuman, without the browser"
-        categories="Network;Email;"
-        ;;
-    *)
-        printf 'install.sh: unknown app %s; choose notslack, notnotion or notsuperhuman\n' "$app" >&2
-        exit 1
-        ;;
-esac
-releases=https://github.com/nothq/$app/releases/latest/download
+ALL_APPS="notslack notnotion notsuperhuman"
+
+resolve_apps() {
+    if [ "$#" -eq 0 ]; then
+        printf '%s\n' "$ALL_APPS"
+        return
+    fi
+    out=""
+    for arg in "$@"; do
+        case "$arg" in
+            all)
+                for a in $ALL_APPS; do
+                    out="$out $a"
+                done
+                ;;
+            notslack | notnotion | notsuperhuman)
+                out="$out $arg"
+                ;;
+            *)
+                fail "unknown app $arg; choose all, notslack, notnotion or notsuperhuman"
+                ;;
+        esac
+    done
+    # Deduplicate while preserving order.
+    dedup=""
+    for a in $out; do
+        case " $dedup " in
+            *" $a "*) ;;
+            *) dedup="${dedup:+$dedup }$a" ;;
+        esac
+    done
+    printf '%s\n' "$dedup"
+}
+
+app_meta() {
+    case "$1" in
+        notslack)
+            summary="Slack, without the browser"
+            categories="Network;InstantMessaging;Chat;"
+            ;;
+        notnotion)
+            summary="Notion, without the browser"
+            categories="Office;"
+            ;;
+        notsuperhuman)
+            summary="Superhuman, without the browser"
+            categories="Network;Email;"
+            ;;
+        *)
+            fail "unknown app $1"
+            ;;
+    esac
+}
 
 main() {
+    apps=$(resolve_apps "$@")
+    count=0
+    for _ in $apps; do
+        count=$((count + 1))
+    done
+
     tmp=$(mktemp -d)
+    mounted=""
     trap 'cleanup' EXIT INT TERM
+
     case "$(uname -s)" in
-        Darwin) install_macos ;;
-        Linux) install_linux ;;
-        *) fail "this installer supports macOS and Linux. On Windows, download $releases/$app-windows-x86_64.zip" ;;
+        Darwin)
+            for app in $apps; do
+                install_macos "$app"
+            done
+            if [ "$count" -eq 1 ] && [ -z "${NOTHQ_NO_OPEN:-}" ]; then
+                open "$dest/$apps.app"
+            elif [ "$count" -gt 1 ]; then
+                say "Installed $apps in $dest"
+            fi
+            ;;
+        Linux)
+            for app in $apps; do
+                install_linux "$app"
+            done
+            ;;
+        *)
+            fail "this installer supports macOS and Linux. On Windows, download from https://nothq.github.io/#apps"
+            ;;
     esac
 }
 
 install_macos() {
+    app=$1
+    releases="https://github.com/nothq/$app/releases/latest/download"
     case "$(uname -m)" in
         arm64) platform=macos-arm64 ;;
         x86_64)
@@ -56,9 +116,10 @@ install_macos() {
     esac
 
     download "$releases/$app-$platform.dmg" "$tmp/$app.dmg"
-    mkdir "$tmp/volume"
-    hdiutil attach -quiet -nobrowse -noautoopen -readonly -mountpoint "$tmp/volume" "$tmp/$app.dmg"
-    mounted=$tmp/volume
+    mount_dir="$tmp/volume-$app"
+    mkdir -p "$mount_dir"
+    hdiutil attach -quiet -nobrowse -noautoopen -readonly -mountpoint "$mount_dir" "$tmp/$app.dmg"
+    mounted=$mount_dir
 
     if [ -w /Applications ]; then
         dest=/Applications
@@ -74,18 +135,18 @@ install_macos() {
     rm -rf "$dest/$app.app"
     ditto "$mounted/$app.app" "$dest/$app.app"
     hdiutil detach -quiet "$mounted"
-    mounted=
+    mounted=""
     # curl never marks files as downloaded from the internet, but a copy made
     # some other way might be; make sure macOS opens it without asking.
     xattr -dr com.apple.quarantine "$dest/$app.app" 2>/dev/null || true
 
     say "Installed $app in $dest"
-    if [ -z "${NOTHQ_NO_OPEN:-}" ]; then
-        open "$dest/$app.app"
-    fi
 }
 
 install_linux() {
+    app=$1
+    app_meta "$app"
+    releases="https://github.com/nothq/$app/releases/latest/download"
     case "$(uname -m)" in
         x86_64 | amd64) platform=linux-x86_64 ;;
         *) fail "unsupported Linux architecture $(uname -m); $app builds for x86_64" ;;
@@ -96,11 +157,12 @@ install_linux() {
     bin=$HOME/.local/bin
 
     download "$releases/$app-$platform.tar.gz" "$tmp/$app.tar.gz"
-    mkdir -p "$tmp/unpack"
-    tar -xzf "$tmp/$app.tar.gz" -C "$tmp/unpack" --strip-components=1
+    unpack="$tmp/unpack-$app"
+    mkdir -p "$unpack"
+    tar -xzf "$tmp/$app.tar.gz" -C "$unpack" --strip-components=1
     rm -rf "$dest"
     mkdir -p "$(dirname "$dest")" "$bin" "$data/applications"
-    mv "$tmp/unpack" "$dest"
+    mv "$unpack" "$dest"
     ln -sf "$dest/$app" "$bin/$app"
 
     cat >"$data/applications/$app.desktop" <<DESKTOP
